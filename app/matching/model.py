@@ -24,16 +24,50 @@ from .preprocessing import preprocess_profiles, encode_user_profile
 from .scoring import calculate_match_score, calculate_batch_match_scores, get_top_matches
 from .location import filter_by_location_radius, add_distance_column
 from .filters import apply_direct_lookups
-from ..db.loader import sync_load_user_profiles
+from ..db.loader import load_user_profiles
+import asyncio
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
+def sync_load_user_profiles(user_ids: List[str]) -> pd.DataFrame:
+    """
+    Synchronous wrapper for async load_user_profiles.
+
+    This is a convenience wrapper for use in synchronous functions.
+    The primary async path (execute) should be preferred for FastAPI endpoints.
+
+    Args:
+        user_ids: List of user UUIDs to load
+
+    Returns:
+        DataFrame with loaded user profiles
+    """
+    try:
+        loop = asyncio.get_event_loop()
+        if loop.is_running():
+            # If called from async context, create new loop
+            import asyncio
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            try:
+                result = loop.run_until_complete(load_user_profiles(user_ids))
+            finally:
+                loop.close()
+        else:
+            result = loop.run_until_complete(load_user_profiles(user_ids))
+        return result
+    except RuntimeError:
+        # No event loop exists, create one
+        result = asyncio.run(load_user_profiles(user_ids))
+        return result
+
+
 def find_best_match(
-    user_id: int,
-    candidate_ids: List[int],
+    user_id: str,
+    candidate_ids: List[str],
     max_distance_km: Optional[int] = None,
     return_top_n: int = 1
 ) -> Dict:
@@ -245,8 +279,8 @@ def knn_search(
 
 
 def batch_match_users(
-    user_ids: List[int],
-    candidate_pool_ids: List[int],
+    user_ids: List[str],
+    candidate_pool_ids: List[str],
     max_distance_km: Optional[int] = None,
     matches_per_user: int = 1
 ) -> Dict[int, Dict]:
@@ -354,9 +388,104 @@ def match_queue(queue_id: int, max_distance_km: Optional[int] = None) -> Dict:
     }
 
 
+async def execute(
+    user_id: str,
+    candidate_ids: List[str],
+    max_distance_km: Optional[int] = None
+) -> Dict:
+    """
+    Execute matching (async entry point for FastAPI).
+
+    This function loads profiles asynchronously and then runs the
+    synchronous matching algorithm. Designed to be called via
+    asyncio.to_thread() from FastAPI endpoints.
+
+    Args:
+        user_id: ID of user seeking match
+        candidate_ids: List of candidate user IDs
+        max_distance_km: Location radius in km
+
+    Returns:
+        Dictionary with match result:
+        {
+            'user_id': int,
+            'match_score': float,
+            'compatibility_breakdown': dict,
+            'distance_km': float
+        }
+
+    Raises:
+        ValueError: If no compatible match found
+    """
+    if max_distance_km is None:
+        max_distance_km = CONFIG.MAX_DISTANCE_KM
+
+    # Load profiles asynchronously
+    all_ids = [user_id] + candidate_ids
+    profiles = await load_user_profiles(all_ids)
+
+    if user_id not in profiles.index:
+        raise ValueError(f"User profile not found: {user_id}")
+
+    # Filter candidates to those who exist in loaded profiles
+    valid_candidate_ids = [cid for cid in candidate_ids if cid in profiles.index]
+    if not valid_candidate_ids:
+        raise ValueError("No valid candidate profiles found")
+
+    user_profile = profiles.loc[user_id]
+    candidates = profiles.loc[valid_candidate_ids]
+
+    # Apply direct lookup filters
+    candidates = apply_direct_lookups(user_profile, candidates)
+    if candidates.empty:
+        raise ValueError("No candidates passed direct lookup filters")
+
+    # Apply location filter
+    candidates = filter_by_location_radius(
+        user_profile['latitude'],
+        user_profile['longitude'],
+        candidates,
+        radius_km=max_distance_km
+    )
+
+    if candidates.empty:
+        raise ValueError(f"No candidates within {max_distance_km}km radius")
+
+    # Add distance column
+    candidates = add_distance_column(
+        user_profile['latitude'],
+        user_profile['longitude'],
+        candidates
+    )
+
+    # Get best match (first candidate after filtering is best match)
+    best_match_id = candidates.index[0]
+    best_match = candidates.loc[best_match_id]
+
+    # Encode features for scoring
+    user_features = encode_user_profile(user_profile)
+    candidate_features = preprocess_profiles(candidates, apply_scaling=True)
+
+    # Calculate match score for best match
+    match_features = candidate_features.loc[[best_match_id]]
+    match_score, breakdown = calculate_batch_match_scores(
+        user_profile,
+        candidates.loc[[best_match_id]],
+        user_features.reshape(1, -1),
+        match_features
+    )
+
+    return {
+        'user_id': user_id,
+        'match_score': match_score,
+        'compatibility_breakdown': breakdown,
+        'distance_km': best_match['distance_km']
+    }
+
+
 def explain_match(
-    user_id: int,
-    candidate_id: int
+    user_id: str,
+    candidate_id: str
 ) -> Dict:
     """
     Explain why two users match (or don't match).
